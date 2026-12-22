@@ -1,4 +1,4 @@
-.PHONY: up topic producer consumer totals watch groups test down reset
+.PHONY: up topic producer consumer totals watch groups test dashboard down reset
 
 KAFKA := docker compose exec -T kafka /opt/kafka/bin
 TOTALS_SQL := SELECT town, product, count(*) AS orders, sum(qty * unit_price) AS revenue FROM orders GROUP BY town, product ORDER BY revenue DESC
@@ -8,6 +8,7 @@ up:
 
 topic:
 	$(KAFKA)/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic orders --partitions 3
+	$(KAFKA)/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic orders-dlq --partitions 1
 
 producer:
 	python3 producer.py
@@ -26,6 +27,9 @@ groups:
 
 test:
 	python3 -m pytest -q
+
+dashboard:
+	streamlit run dashboard.py
 
 down:
 	docker compose down

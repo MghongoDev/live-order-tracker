@@ -1,3 +1,4 @@
+import json
 import time
 
 import psycopg
@@ -83,9 +84,68 @@ def test_insert_is_idempotent(db):
 
 
 class FakeMessage:
-    def __init__(self, value, offset=0):
-        self.value = value
+    def __init__(self, value, offset=0, key=None):
+        if isinstance(value, (bytes, bytearray)):
+            self.value = bytes(value)
+        else:
+            self.value = json.dumps(value).encode()
         self.offset = offset
+        self.key = key
+
+
+REQUIRED_FIELDS = {
+    "order_id",
+    "town",
+    "product",
+    "qty",
+    "unit_price",
+    "ts",
+    "customer",
+    "shop",
+}
+
+
+class FakeDB:
+    def __init__(self, fail_times=0, error=None, fail_always=False):
+        self.fail_times = fail_times
+        self.error = error or psycopg.OperationalError("db down")
+        self.fail_always = fail_always
+        self.rows = []
+        self.closed = False
+
+    def execute(self, sql, params):
+        if self.fail_always:
+            raise self.error
+        if self.fail_times:
+            self.fail_times -= 1
+            raise self.error
+        missing = REQUIRED_FIELDS - set(params)
+        if missing:
+            raise KeyError(next(iter(missing)))
+        self.rows.append(params["order_id"])
+
+    def close(self):
+        self.closed = True
+
+
+class FakeDLQ:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, topic, key=None, value=None):
+        self.sent.append({"topic": topic, "key": key, "value": value})
+        return self
+
+    def get(self, timeout=None):
+        return self
+
+    def close(self):
+        pass
+
+
+class FailingDLQ(FakeDLQ):
+    def send(self, topic, key=None, value=None):
+        raise RuntimeError("dlq down")
 
 
 class FakeTopicPartition:
@@ -114,30 +174,19 @@ class FakeConsumer:
         self.closed = True
 
 
-class FakeDB:
-    def __init__(self, fail_times=0, error=None):
-        self.fail_times = fail_times
-        self.error = error or psycopg.OperationalError("db down")
-        self.rows = []
-        self.closed = False
-
-    def execute(self, sql, params):
-        if self.fail_times:
-            self.fail_times -= 1
-            raise self.error
-        self.rows.append(params["order_id"])
-
-    def close(self):
-        self.closed = True
-
-
 @pytest.fixture
 def run_consumer(monkeypatch):
-    def start(batches, dbs):
+    def start(batches, dbs, dlq=None):
         fake_consumer = FakeConsumer(batches)
+        dlq = dlq or FakeDLQ()
         handlers = {}
         monkeypatch.setattr(
             consumer_mod, "build_consumer", lambda *args, **kwargs: fake_consumer
+        )
+        monkeypatch.setattr(
+            consumer_mod,
+            "build_dlq_producer",
+            lambda *args, **kwargs: dlq,
         )
         monkeypatch.setattr(
             consumer_mod.signal,
@@ -158,27 +207,28 @@ def run_consumer(monkeypatch):
         monkeypatch.setattr(consumer_mod.psycopg, "connect", fake_connect)
         fake_consumer.on_empty = lambda: handlers[consumer_mod.signal.SIGINT](None, None)
         consumer_mod.run("localhost:9092", "orders", "test", "fake-dsn")
-        return fake_consumer, connections
+        return fake_consumer, connections, dlq
 
     return start
 
 
 def test_successful_order_is_stored_and_committed(run_consumer):
     order = make_order()
-    fake_consumer, connections = run_consumer(
+    fake_consumer, connections, dlq = run_consumer(
         [{FakeTopicPartition(): [FakeMessage(order)]}],
         [FakeDB()],
     )
     assert fake_consumer.commits == 1
     assert fake_consumer.closed
     assert connections[0].rows == [order["order_id"]]
+    assert dlq.sent == []
 
 
 def test_transient_database_error_retries_without_committing(run_consumer):
     order = make_order()
     failing = FakeDB(fail_times=1)
     healthy = FakeDB()
-    fake_consumer, connections = run_consumer(
+    fake_consumer, connections, dlq = run_consumer(
         [{FakeTopicPartition(): [FakeMessage(order)]}],
         [failing, healthy],
     )
@@ -186,13 +236,67 @@ def test_transient_database_error_retries_without_committing(run_consumer):
     assert healthy.rows == [order["order_id"]]
     assert fake_consumer.commits == 1
     assert len(connections) == 2
+    assert dlq.sent == []
 
 
-def test_poison_message_is_dropped_but_committed(run_consumer):
-    fake_consumer, connections = run_consumer(
-        [{FakeTopicPartition(): [FakeMessage(["not", "an", "order"])]}],
+def test_json_array_is_dlq_dropped_and_committed(run_consumer):
+    raw = json.dumps(["not", "an", "order"]).encode()
+    fake_consumer, connections, dlq = run_consumer(
+        [{FakeTopicPartition(): [FakeMessage(raw)]}],
         [FakeDB()],
     )
     assert connections[0].rows == []
     assert fake_consumer.commits == 1
     assert len(connections) == 1
+    assert dlq.sent[0]["topic"] == consumer_mod.DLQ_TOPIC
+    assert dlq.sent[0]["value"] == raw
+
+
+def test_non_json_message_is_dlq_dropped_and_committed(run_consumer):
+    raw = b"{not json"
+    fake_consumer, connections, dlq = run_consumer(
+        [{FakeTopicPartition(): [FakeMessage(raw)]}],
+        [FakeDB()],
+    )
+    assert connections[0].rows == []
+    assert fake_consumer.commits == 1
+    assert dlq.sent[0]["value"] == raw
+
+
+def test_constraint_violation_is_dlq_dropped_and_committed(run_consumer):
+    order = make_order()
+    order["qty"] = 0
+    raw = json.dumps(order).encode()
+    fake_consumer, connections, dlq = run_consumer(
+        [{FakeTopicPartition(): [FakeMessage(raw)]}],
+        [FakeDB(error=psycopg.IntegrityError("check constraint"), fail_always=True)],
+    )
+    assert connections[0].rows == []
+    assert fake_consumer.commits == 1
+    assert dlq.sent[0]["value"] == raw
+
+
+def test_missing_field_is_dlq_dropped_and_committed(run_consumer):
+    order = make_order()
+    del order["town"]
+    raw = json.dumps(order).encode()
+    fake_consumer, connections, dlq = run_consumer(
+        [{FakeTopicPartition(): [FakeMessage(raw)]}],
+        [FakeDB()],
+    )
+    assert connections[0].rows == []
+    assert fake_consumer.commits == 1
+    assert dlq.sent[0]["value"] == raw
+
+
+def test_dlq_failure_stops_without_committing(run_consumer):
+    order = make_order()
+    order["qty"] = 0
+    raw = json.dumps(order).encode()
+    fake_consumer, connections, dlq = run_consumer(
+        [{FakeTopicPartition(): [FakeMessage(raw)]}],
+        [FakeDB(error=psycopg.IntegrityError("check"), fail_always=True)],
+        dlq=FailingDLQ(),
+    )
+    assert fake_consumer.commits == 0
+    assert connections[0].rows == []

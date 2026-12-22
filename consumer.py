@@ -1,14 +1,15 @@
 """Consume orders from Kafka and store them in Postgres."""
 
 import argparse
+import json
 import logging
 import os
 import signal
 import time
 
 import psycopg
-from kafka import KafkaConsumer
-from kafka.serializer import JsonSerializer
+from kafka import KafkaConsumer, KafkaProducer
+from kafka.serializer import Serializer
 
 DEFAULT_DSN = os.environ.get(
     "DATABASE_URL",
@@ -17,6 +18,7 @@ DEFAULT_DSN = os.environ.get(
 
 RETRY_DELAY = 1.0
 MAX_RETRY_DELAY = 30.0
+DLQ_TOPIC = "orders-dlq"
 DROP_ERRORS = (KeyError, TypeError, psycopg.DataError, psycopg.IntegrityError)
 RETRY_ERRORS = (psycopg.InterfaceError, psycopg.OperationalError)
 
@@ -39,12 +41,51 @@ def build_consumer(bootstrap, topic, group):
         group_id=group,
         auto_offset_reset="earliest",
         enable_auto_commit=False,
-        value_deserializer=JsonSerializer(),
     )
+
+
+class _BytesSerializer(Serializer):
+    """Pass bytes through unchanged, as the producer and consumer store them."""
+
+    def serialize(self, topic, headers, data):
+        return data
+
+
+def build_dlq_producer(bootstrap):
+    return KafkaProducer(
+        bootstrap_servers=bootstrap,
+        key_serializer=_BytesSerializer(),
+        value_serializer=_BytesSerializer(),
+        acks="all",
+    )
+
+
+def parse_order(raw):
+    """Return the order as a dict, or None when the value is not a JSON object."""
+    try:
+        order = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(order, dict):
+        return None
+    return order
 
 
 def store_order(db, order):
     db.execute(INSERT_SQL, order)
+
+
+def send_to_dlq(dlq, msg):
+    """Send the raw value to the dead-letter topic. Report success."""
+    try:
+        dlq.send(DLQ_TOPIC, key=msg.key, value=msg.value).get(timeout=10)
+    except Exception as exc:
+        log.error(
+            "could not send offset %s to %s: %s", msg.offset, DLQ_TOPIC, exc
+        )
+        return False
+    log.warning("sent order at offset %s to %s", msg.offset, DLQ_TOPIC)
+    return True
 
 
 def close_quietly(db):
@@ -68,19 +109,22 @@ def connect_with_retry(dsn, should_stop):
     return None
 
 
-def store_with_retry(db, dsn, msg, should_stop):
+def store_with_retry(db, dsn, msg, order, dlq, should_stop):
     """Store one message and report 'stored', 'dropped' or 'stopped'.
 
-    Malformed or invalid orders are dropped with an error log. Transient
-    connection errors are retried on a fresh connection so the message is
-    never skipped and its offset is only committed once handled.
+    Malformed or invalid orders are sent to the dead-letter topic and then
+    committed. Transient connection errors are retried on a fresh connection
+    so the message is never skipped and its offset is only committed once
+    handled.
     """
     while not should_stop():
         try:
-            store_order(db, msg.value)
+            store_order(db, order)
             return db, "stored"
         except DROP_ERRORS as exc:
             log.error("dropping order at offset %s: %s", msg.offset, exc)
+            if not send_to_dlq(dlq, msg):
+                return db, "stopped"
             return db, "dropped"
         except RETRY_ERRORS as exc:
             log.warning(
@@ -95,6 +139,7 @@ def store_with_retry(db, dsn, msg, should_stop):
 
 def run(bootstrap, topic, group, dsn):
     consumer = build_consumer(bootstrap, topic, group)
+    dlq = build_dlq_producer(bootstrap)
     stop = False
 
     def handle_signal(signum, frame):
@@ -114,21 +159,32 @@ def run(bootstrap, topic, group, dsn):
                 for msg in messages:
                     if stop:
                         break
-                    db, outcome = store_with_retry(db, dsn, msg, should_stop)
-                    if outcome in ("stored", "dropped"):
+                    order = parse_order(msg.value)
+                    if order is None:
+                        log.error("dropping malformed JSON at offset %s", msg.offset)
+                        if not send_to_dlq(dlq, msg):
+                            stop = True
+                            break
                         consumer.commit()
+                        continue
+                    db, outcome = store_with_retry(
+                        db, dsn, msg, order, dlq, should_stop
+                    )
+                    if outcome == "stopped":
+                        stop = True
+                        break
+                    consumer.commit()
                     if outcome == "stored":
                         log.info(
                             "stored %s town=%s partition=%s offset=%s",
-                            msg.value.get("order_id"),
-                            msg.value.get("town"),
+                            order["order_id"],
+                            order["town"],
                             tp.partition,
                             msg.offset,
                         )
-                    if outcome == "stopped":
-                        break
     finally:
         consumer.close()
+        dlq.close()
         if db is not None:
             db.close()
 

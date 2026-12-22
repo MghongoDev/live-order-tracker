@@ -1,6 +1,6 @@
 # Live order tracker
 
-A Python producer publishes fake Kenyan shop orders to Kafka. A consumer stores each order in PostgreSQL. SQL queries then show running totals by town and product, and the totals stay correct when the consumer restarts.
+A Python producer publishes fake Kenyan shop orders to Kafka. A consumer stores each order in PostgreSQL and sends anything it cannot store to a dead-letter topic. SQL queries then show running totals by town and product, and the totals stay correct when the consumer restarts.
 
 ![Live run of the producer, consumer and totals query](docs/totals.png)
 
@@ -23,6 +23,7 @@ Project files:
 |---|---|
 | `producer.py` | Generates fake orders and publishes them to Kafka |
 | `consumer.py` | Reads orders from Kafka and writes them to PostgreSQL |
+| `dashboard.py` | Streamlit app that shows the same totals in a browser |
 | `db/init.sql` | Creates the `orders` table and its index |
 | `docker-compose.yml` | Runs Kafka and PostgreSQL |
 | `Makefile` | Short commands for every common task |
@@ -66,7 +67,7 @@ make consumer   # terminal 2: stores each order
 make watch      # terminal 3: totals table, refreshed every 2 seconds
 ```
 
-Press Ctrl-C to stop any of them. `make down` stops the containers and keeps the data volumes. `make reset` deletes the containers and the volumes.
+Press Ctrl-C to stop any of them. Run `make dashboard` in a fourth terminal to open the same totals in a browser at http://localhost:8501. `make down` stops the containers and keeps the data volumes. `make reset` deletes the containers and the volumes.
 
 ## How-to guides
 
@@ -93,6 +94,21 @@ docker compose exec -T postgres psql -U postgres -d orders \
 
 The two counts match because `order_id` is the primary key.
 
+### Inspect the dead-letter topic
+
+```bash
+docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 \
+  --topic orders-dlq \
+  --from-beginning
+```
+
+Each line is the original value of an order the consumer could not store. The consumer sends the value unchanged, so a line is either the original JSON object or the original raw bytes.
+
+### Run the dashboard
+
+Run `make dashboard` and open http://localhost:8501. The app runs the same totals query as `make totals`, refreshes every two seconds, and has a Refresh button that clears its cache.
+
 ### Change the produce rate
 
 ```bash
@@ -112,13 +128,14 @@ Run `make reset`, then `make up` and `make topic`. `db/init.sql` runs again when
 | Target | What it does |
 |---|---|
 | `up` | Starts Kafka and PostgreSQL and waits for health checks |
-| `topic` | Creates the `orders` topic with three partitions if it does not exist |
+| `topic` | Creates the `orders` topic with three partitions and the `orders-dlq` topic with one partition if they do not exist |
 | `producer` | Runs `producer.py` at the default rate of one order per second |
 | `consumer` | Runs `consumer.py` in group `order-tracker` |
 | `totals` | Prints one totals table sorted by revenue |
 | `watch` | Repeats the totals query every two seconds |
 | `groups` | Describes group `order-tracker`, its offsets and lag |
 | `test` | Runs the test suite |
+| `dashboard` | Runs the Streamlit app on port 8501 |
 | `down` | Stops the containers and keeps the volumes |
 | `reset` | Removes the containers and the volumes |
 
@@ -181,16 +198,17 @@ CREATE INDEX IF NOT EXISTS orders_town_product_idx ON orders (town, product);
 - Kafka runs one `apache/kafka:4.1.0` container in KRaft mode, with broker and controller roles in the same process.
 - PostgreSQL runs `postgres:17` and publishes port 5433 on the host. Kafka publishes port 9092.
 - Named volumes `kafka-data` and `pg-data` hold both stores across restarts.
-- `KAFKA_AUTO_CREATE_TOPICS_ENABLE` is `false`, so `make topic` creates the topic.
+- `KAFKA_AUTO_CREATE_TOPICS_ENABLE` is `false`, so `make topic` creates the topics.
 - The consumer reads `DATABASE_URL` when set. The `--dsn` option overrides it.
+- `make topic` creates `orders-dlq` with one partition. The dashboard uses the same default connection as the consumer.
 - Connection details for the bundled PostgreSQL are in `docker-compose.yml`.
 
 ### Tests
 
-Run `make test`. The suite has 10 tests:
+Run `make test`. The suite has 14 tests:
 
 - Six tests cover the producer: order fields, the town list, catalogue prices, quantity range, unique order IDs and positive revenue.
-- Three tests run the consumer loop against a fake consumer and fake database: one checks a stored and committed order, one checks that a transient database error reconnects and retries, and one checks that a malformed message is dropped and committed.
+- Seven tests run the consumer loop against a fake consumer and fake database: one checks a stored and committed order, one checks that a transient database error reconnects and retries, four check that a JSON array, non-JSON bytes, a quantity below one, and a missing field are sent to `orders-dlq` and committed, and one checks that a dead-letter send failure stops the consumer without committing.
 - One test inserts the same order twice into the live PostgreSQL table and checks that only one row exists. It skips when PostgreSQL is unreachable or the table is missing.
 
 ## Explanation
@@ -216,7 +234,7 @@ Delivery is at least once. The write is idempotent, so each order lands in the t
 For each message the consumer does one of three things:
 
 - Stores the order, then commits the offset.
-- Drops a malformed or invalid order (missing fields, wrong types, a constraint violation), logs an error with the offset, then commits the offset so the consumer can move past it.
+- Sends a malformed or invalid order (missing fields, wrong types, a constraint violation) to `orders-dlq` with its original key and value, logs an error with the offset, then commits the offset so the consumer can move past it.
 - On a connection error, closes the database handle, reconnects with backoff from 1 second to a 30 second cap, and retries the same message. It commits only after that message is stored or dropped. A stop signal ends the retry loop.
 
 The insert and the offset commit are not atomic. If the consumer dies after the insert and before the commit, the next run reads the message again, hits the primary key conflict, and skips the row. The count stays correct.
@@ -225,8 +243,9 @@ Other errors, such as a missing table or a bad query, stop the consumer. The com
 
 Known gaps:
 
-- A value that is not valid JSON raises inside the Kafka poll call and stops the consumer. There is no dead-letter topic yet.
-- Dropped orders are recorded in the log only.
+- If the consumer dies after sending to `orders-dlq` and before committing, the message is redelivered and appears in the dead-letter topic twice.
+- The dead-letter topic has one partition, so it does not add parallelism.
+- There is no tool to replay a dead-letter message back to `orders`.
 
 ### Design decisions
 
@@ -243,6 +262,12 @@ Known gaps:
 **Host port 5433 for PostgreSQL.** The consumer's default connection settings use the host port from `docker-compose.yml`, which is 5433.
 
 **Retry or drop by error class.** Malformed data fails the same way on every attempt, so the consumer drops it and commits. Connection errors usually clear on their own, so the consumer reconnects and retries. The two groups are `DROP_ERRORS` and `RETRY_ERRORS` in `consumer.py`.
+
+**Dead-letter topic.** `orders-dlq` holds the original key and value for anything the consumer cannot store. The consumer commits only after the dead-letter send succeeds, so a bad value is quarantined rather than skipped or lost.
+
+**Raw bytes in the consumer.** The consumer reads values as bytes and parses each one with `json.loads` inside the message loop. A decoder that raises during `poll` would stop the whole consumer, so parsing happens per message and a bad value becomes a dead-letter message instead of a crash.
+
+**Streamlit dashboard.** The dashboard is a read-only client of the same totals query. It adds no write path and no new storage, so the pipeline's delivery guarantees are unchanged.
 
 ### Glossary
 
@@ -270,7 +295,16 @@ MVP requirements from the implementation guide are in place. Checks run on 2026-
 - Catch-up: five orders produced while the consumer was stopped showed total lag 5 under `make groups`. After the consumer restarted, lag returned to 0 and the table held 81 rows with 81 distinct order IDs at that check.
 - Partition sharing: two consumers in group `order-tracker` held partitions 2 and 1, shown by `make groups`.
 - Live totals: `make watch` refreshed five times in seven seconds.
-- Tests: `make test` passed 10 of 10.
+- Tests: `make test` passed 10 of 10 at that check.
+
+On 2026-12-22 the dead-letter path and dashboard were verified with Docker running:
+
+- Five valid orders were stored. The consumer stayed up after two bad messages: one non-JSON value and one order with `qty` 0.
+- Both bad values are present in `orders-dlq` with their original payloads.
+- The group had lag 0 on all three partitions, and the table held 94 rows with 94 distinct order IDs.
+- The dashboard ran under Streamlit's test harness with no exceptions and returned 67 town/product rows. The per-town revenue aggregation produced Thika 4420, Nairobi 4310 and Meru 3830 at that check.
+
+`make test` passed 14 of 14 with PostgreSQL running.
 
 Order counts grow as the producer runs. Re-run the queries to see current numbers.
 
